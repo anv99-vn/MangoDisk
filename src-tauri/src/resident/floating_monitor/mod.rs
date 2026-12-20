@@ -6,9 +6,9 @@ mod geometry;
 #[cfg(windows)]
 mod interaction;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-mod menu;
+pub(crate) mod menu;
 #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
-mod menu_preferences;
+pub(crate) mod menu_preferences;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
@@ -22,7 +22,7 @@ mod native;
 mod placement;
 mod sizing;
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-mod window;
+pub(crate) mod window;
 
 use super::{preference_schema::FloatingPreferences, tray_display::display_entry::DisplayEntry};
 use serde::Serialize;
@@ -42,7 +42,7 @@ pub struct Snapshot {
     pub columns: Option<Vec<f64>>,
 }
 
-pub use sizing::LayoutMeasurement;
+pub use sizing::{ItemMeasurement, LayoutMeasurement};
 
 #[cfg(windows)]
 pub use interaction::{anchor, panel_position, toggle_click_through, toggle_page};

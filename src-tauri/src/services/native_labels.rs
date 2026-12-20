@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 use tauri_plugin_store::StoreExt;
 
+#[derive(Clone)]
 pub struct NativeLabels {
     pub locale: String,
     messages: &'static Value,

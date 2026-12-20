@@ -3,13 +3,13 @@ use crate::resident::preference_schema::{
     FloatingBackground, FloatingFontSize, FloatingLayout, FloatingPreferences,
 };
 
-pub(super) const FONT_SIZES: [(&str, FloatingFontSize); 4] = [
+pub(crate) const FONT_SIZES: [(&str, FloatingFontSize); 4] = [
     ("standard", FloatingFontSize::Standard),
     ("larger", FloatingFontSize::Larger),
     ("large", FloatingFontSize::Large),
     ("extraLarge", FloatingFontSize::ExtraLarge),
 ];
-pub(super) const BACKGROUNDS: [(&str, FloatingBackground); 7] = [
+pub(crate) const BACKGROUNDS: [(&str, FloatingBackground); 7] = [
     ("default", FloatingBackground::Default),
     ("darkGray", FloatingBackground::DarkGray),
     ("inkBlue", FloatingBackground::InkBlue),
@@ -18,7 +18,7 @@ pub(super) const BACKGROUNDS: [(&str, FloatingBackground); 7] = [
     ("black", FloatingBackground::Black),
     ("white", FloatingBackground::White),
 ];
-pub(super) const OPACITIES: [u8; 6] = [100, 90, 80, 70, 60, 50];
+pub(crate) const OPACITIES: [u8; 6] = [100, 90, 80, 70, 60, 50];
 
 pub(super) fn apply(preferences: &mut FloatingPreferences, action: &str) -> bool {
     match action {

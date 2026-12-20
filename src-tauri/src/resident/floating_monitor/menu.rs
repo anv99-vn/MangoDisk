@@ -7,6 +7,7 @@ use tauri::{
     Manager,
 };
 
+#[cfg(not(windows))]
 pub fn install(window: &tauri::WebviewWindow) {
     let app = window.app_handle().clone();
     window.on_menu_event(move |_, event| {
@@ -160,7 +161,7 @@ pub fn open(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     window.popup_menu(&menu)
 }
 
-fn act(app: &tauri::AppHandle, action: &str) -> tauri::Result<()> {
+pub(crate) fn act(app: &tauri::AppHandle, action: &str) -> tauri::Result<()> {
     match action {
         "floating-reset" => {
             window::reset(app);

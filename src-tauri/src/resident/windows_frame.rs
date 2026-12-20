@@ -1,5 +1,7 @@
 //! Recalculate the hidden caption before sizing shadowed borderless windows.
-pub(super) fn refresh(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+
+/// Surfaces only expose a raw window handle on every backend.
+pub(super) fn refresh_handle(hwnd: usize) -> tauri::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     };
@@ -8,10 +10,9 @@ pub(super) fn refresh(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     // hidden caption as a client-area offset. Tao adds that stale offset when
     // sizing, extending the popup over the taskbar. Recalculate the native frame
     // before measuring offsets, including after a target-monitor DPI transition.
-    let hwnd = window.hwnd()?.0;
     let updated = unsafe {
         SetWindowPos(
-            hwnd.cast(),
+            hwnd as _,
             std::ptr::null_mut(),
             0,
             0,
