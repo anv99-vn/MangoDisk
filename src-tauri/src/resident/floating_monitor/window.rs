@@ -6,7 +6,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
 };
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager};
+#[cfg(not(windows))]
+use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 struct State {
     snapshot: Mutex<Option<Snapshot>>,
@@ -37,10 +39,14 @@ pub fn install(app: &tauri::AppHandle) {
 pub fn prepare(app: &tauri::AppHandle, preferences: &ResidentPreferences) -> tauri::Result<()> {
     let state = app.state::<State>();
     let _creation = state.creation.lock().unwrap_or_else(|e| e.into_inner());
-    if !requested(preferences) || app.get_webview_window(LABEL).is_some() {
+    #[cfg(windows)]
+    let exists = crate::resident::native_ui::surface_for(app, LABEL).is_some();
+    #[cfg(not(windows))]
+    let exists = app.get_webview_window(LABEL).is_some();
+    if !requested(preferences) || exists {
         return Ok(());
     }
-    // Document readiness and native placement cannot survive a WebView replacement.
+    // Document readiness and native placement cannot survive a surface replacement.
     state.ready.store(false, Ordering::Relaxed);
     *state.measurements.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state
@@ -50,39 +56,44 @@ pub fn prepare(app: &tauri::AppHandle, preferences: &ResidentPreferences) -> tau
         .invalidate_window();
     #[cfg(windows)]
     state.click_through.store(false, Ordering::Relaxed);
-    let builder =
-        WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("floating-monitor.html".into()))
-            .title(localized_title(
-                &crate::services::native_labels::NativeLabels::load(app).locale,
-            ))
-            .inner_size(114.0, 26.0)
-            .decorations(false)
-            .resizable(false)
-            .maximizable(false)
-            .minimizable(false)
-            .visible(false)
-            .focused(false)
-            .skip_taskbar(true)
-            .shadow(false)
-            .transparent(true)
-            .always_on_top(preferences.floating.always_on_top);
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .accept_first_mouse(true)
-        .visible_on_all_workspaces(true);
-    let window = builder.build()?;
     #[cfg(windows)]
-    crate::webview_recovery::install(&window);
-    super::menu::install(&window);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    super::native::configure(&window)?;
-    window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
-            api.prevent_close();
-        }
-    });
-    log::info!("resident_floating_created outcome=hidden_until_ready");
-    Ok(())
+    {
+        crate::resident::native_ui::prepare_monitor(app).map_err(tauri::Error::Io)
+    }
+    #[cfg(not(windows))]
+    {
+        let builder =
+            WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("floating-monitor.html".into()))
+                .title(localized_title(
+                    &crate::services::native_labels::NativeLabels::load(app).locale,
+                ))
+                .inner_size(114.0, 26.0)
+                .decorations(false)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .visible(false)
+                .focused(false)
+                .skip_taskbar(true)
+                .shadow(false)
+                .transparent(true)
+                .always_on_top(preferences.floating.always_on_top);
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .accept_first_mouse(true)
+            .visible_on_all_workspaces(true);
+        let window = builder.build()?;
+        super::menu::install(&window);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        super::native::configure(&window)?;
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+            }
+        });
+        log::info!("resident_floating_created outcome=hidden_until_ready");
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -99,7 +110,7 @@ pub(crate) fn recreate_webview(app: &tauri::AppHandle) -> tauri::Result<()> {
     // Recovery runs on a worker. Restore dependent panels only after their anchor
     // has real geometry; fullscreen-hidden monitors still complete placement.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while let Some(window) = app.get_webview_window(LABEL) {
+    while let Some(surface) = crate::resident::native_ui::surface_for(app, LABEL) {
         if app
             .state::<State>()
             .position
@@ -108,7 +119,7 @@ pub(crate) fn recreate_webview(app: &tauri::AppHandle) -> tauri::Result<()> {
             .is_applied()
         {
             // This UI-thread getter also drains the render that applied placement.
-            let _ = window.is_visible()?;
+            let _ = surface.is_visible();
             break;
         }
         if std::time::Instant::now() >= deadline {
@@ -138,7 +149,7 @@ pub fn prewarm(app: &tauri::AppHandle) {
     });
 }
 
-pub(super) fn requested(preferences: &ResidentPreferences) -> bool {
+pub(crate) fn requested(preferences: &ResidentPreferences) -> bool {
     if !preferences.enabled {
         return false;
     }
@@ -211,15 +222,22 @@ pub fn update(
 }
 
 pub fn ready(app: &tauri::AppHandle) -> Option<Snapshot> {
-    let state = app.state::<State>();
     log::info!("resident_floating_ready stage=measure_layout");
+    let snapshot = snapshot(app);
+    app.state::<std::sync::Arc<crate::resident::runtime::ResidentState>>()
+        .wake();
+    snapshot
+}
+
+/// Latest committed snapshot for native surfaces; the WebView frontend
+/// receives the same payload through the EVENT channel in `render`.
+pub(crate) fn snapshot(app: &tauri::AppHandle) -> Option<Snapshot> {
+    let state = app.state::<State>();
     let snapshot = state
         .snapshot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    app.state::<std::sync::Arc<crate::resident::runtime::ResidentState>>()
-        .wake();
     snapshot
 }
 
@@ -248,15 +266,15 @@ pub fn set_layout(app: &tauri::AppHandle, measurement: LayoutMeasurement) -> boo
 }
 
 pub fn update_title(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window(LABEL) {
-        window.set_title(&localized_title(locale))?;
+    if let Some(surface) = crate::resident::native_ui::surface_for(app, LABEL) {
+        surface.set_title(&localized_title(locale))?;
     }
     Ok(())
 }
 
 fn render(app: &tauri::AppHandle) -> tauri::Result<()> {
     let state = app.state::<State>();
-    let Some(window) = app.get_webview_window(LABEL) else {
+    let Some(surface) = crate::resident::native_ui::surface_for(app, LABEL) else {
         return Ok(());
     };
     let snapshot = state
@@ -265,14 +283,14 @@ fn render(app: &tauri::AppHandle) -> tauri::Result<()> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let Some(mut snapshot) = snapshot else {
-        if window.is_visible()? {
-            super::native::set_visible(&window, false)?;
+        if surface.is_visible()? {
+            super::native::set_visible(&surface, false)?;
         }
         return Ok(());
     };
     #[cfg(windows)]
     super::interaction::apply_cursor_events(
-        &window,
+        &surface,
         &state.click_through,
         snapshot.preferences.click_through,
     )?;
@@ -298,24 +316,42 @@ fn render(app: &tauri::AppHandle) -> tauri::Result<()> {
         .unwrap_or_else(|| {
             vec![108.0 * snapshot.preferences.font_size.row_height() / 20.0; snapshot.entries.len()]
         });
-    window.set_always_on_top(snapshot.preferences.always_on_top)?;
-    snapshot.columns = super::placement::apply(&window, &snapshot, &state.position, &widths)?;
+    surface.set_always_on_top(snapshot.preferences.always_on_top)?;
+    snapshot.columns = super::placement::apply(&surface, &snapshot, &state.position, &widths)?;
     if snapshot.columns.is_none() {
         return Ok(());
     }
+    // Native surfaces read the negotiated columns back from shared state; the
+    // emitted WebView snapshot below carries them in its own payload.
     #[cfg(windows)]
-    let fullscreen = snapshot.preferences.hide_on_fullscreen && super::native::fullscreen(&window);
+    let native_surface = matches!(surface, crate::resident::native_ui::Surface::Native(_));
+    #[cfg(not(windows))]
+    let native_surface = false;
+    if native_surface {
+        if let Some(columns) = &snapshot.columns {
+            if let Some(current) = state
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                current.columns = Some(columns.clone());
+            }
+        }
+    }
+    #[cfg(windows)]
+    let fullscreen = snapshot.preferences.hide_on_fullscreen && super::native::fullscreen(&surface);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let fullscreen = super::native::fullscreen(&window);
+    let fullscreen = super::native::fullscreen(&surface);
     let visible = !fullscreen;
     if visible {
         app.emit_to(LABEL, EVENT, &snapshot)?;
     }
-    if visible != window.is_visible()? {
+    if visible != surface.is_visible()? {
         if visible {
-            super::native::set_visible(&window, true)?;
+            super::native::set_visible(&surface, true)?;
         } else {
-            super::native::set_visible(&window, false)?;
+            super::native::set_visible(&surface, false)?;
         }
         log::info!("resident_floating_visibility visible={visible} fullscreen={fullscreen}");
     }
@@ -323,7 +359,7 @@ fn render(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 pub fn show(app: &tauri::AppHandle) {
-    if app.get_webview_window(LABEL).is_none() {
+    if crate::resident::native_ui::surface_for(app, LABEL).is_none() {
         let preferences = app
             .state::<std::sync::Arc<crate::resident::runtime::ResidentState>>()
             .preferences
@@ -335,8 +371,8 @@ pub fn show(app: &tauri::AppHandle) {
             return;
         }
     }
-    if let Some(window) = app.get_webview_window(LABEL) {
-        if let Err(error) = window.unminimize() {
+    if let Some(surface) = crate::resident::native_ui::surface_for(app, LABEL) {
+        if let Err(error) = surface.unminimize() {
             crate::resident::diagnostics::Failure::record("floating_restore", &error);
         }
     }
@@ -346,7 +382,7 @@ pub fn show(app: &tauri::AppHandle) {
     }
 }
 
-pub(super) fn finish_drag(app: &tauri::AppHandle) {
+pub(crate) fn finish_drag(app: &tauri::AppHandle) {
     // Native Moved events also follow DPI and work-area changes. Only an
     // explicit drag gesture may replace the saved anchor.
     app.state::<State>()
@@ -356,7 +392,7 @@ pub(super) fn finish_drag(app: &tauri::AppHandle) {
         .finish_drag();
 }
 
-pub(super) fn reset(app: &tauri::AppHandle) {
+pub(crate) fn reset(app: &tauri::AppHandle) {
     let state = app.state::<State>();
     let mut position = state.position.lock().unwrap_or_else(|e| e.into_inner());
     position.reset();

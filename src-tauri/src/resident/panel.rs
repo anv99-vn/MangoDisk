@@ -2,7 +2,11 @@ use std::sync::{atomic::Ordering, Arc};
 
 #[cfg(not(target_os = "macos"))]
 use tauri::PhysicalPosition;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager};
+#[cfg(not(windows))]
+use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+use super::native_ui::Surface;
 
 use super::{panel_page::PanelPage, runtime::ResidentState, PANEL_LABEL};
 
@@ -236,9 +240,20 @@ fn ensure_created(app: &tauri::AppHandle) -> tauri::Result<()> {
         .panel_creation
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    #[cfg(windows)]
+    {
+        if super::native_ui::surface_for(app, PANEL_LABEL).is_none() {
+            state.panel_hide_blurs.store(0, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            super::native_ui::prepare_panel(app).map_err(tauri::Error::Io)?;
+            log::info!(
+                "resident_panel_created elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        }
+    }
+    #[cfg(not(windows))]
     if app.get_webview_window(PANEL_LABEL).is_none() {
-        #[cfg(windows)]
-        state.panel_hide_blurs.store(0, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let builder =
             WebviewWindowBuilder::new(app, PANEL_LABEL, WebviewUrl::App("tray-panel.html".into()))
@@ -263,8 +278,6 @@ fn ensure_created(app: &tauri::AppHandle) -> tauri::Result<()> {
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
         let window = builder.build()?;
-        #[cfg(windows)]
-        crate::webview_recovery::install(&window);
         #[cfg(target_os = "macos")]
         {
             let app = app.clone();
@@ -321,7 +334,7 @@ fn ensure_created(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn focused(app: &tauri::AppHandle) {
+pub(crate) fn focused(app: &tauri::AppHandle) {
     log::info!("resident_panel_focus_changed focused=true");
     let state = app.state::<Arc<ResidentState>>();
     if let Some(started) = state
@@ -352,8 +365,8 @@ pub fn is_visible(app: &tauri::AppHandle) -> tauri::Result<bool> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        app.get_webview_window(PANEL_LABEL)
-            .map_or(Ok(false), |window| window.is_visible())
+        super::native_ui::surface_for(app, PANEL_LABEL)
+            .map_or(Ok(false), |surface| surface.is_visible())
     }
 }
 
@@ -400,10 +413,10 @@ fn macos_panel_behavior(
 
 #[cfg(windows)]
 fn native_panel_is_focused(app: &tauri::AppHandle) -> bool {
-    app.get_webview_window(PANEL_LABEL)
-        .and_then(|window| window.hwnd().ok())
+    super::native_ui::surface_for(app, PANEL_LABEL)
+        .and_then(|surface| surface.hwnd())
         .is_some_and(|hwnd| unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd.0.cast()
+            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd
         })
 }
 
@@ -421,12 +434,12 @@ fn ignore_queued_blur(pending: &std::sync::atomic::AtomicU32, focused: bool) -> 
 }
 
 #[cfg(windows)]
-fn tray_owns_focus(app: &tauri::AppHandle) -> bool {
+pub(crate) fn tray_owns_focus(app: &tauri::AppHandle) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
     };
-    let Some(window) = app.get_webview_window(PANEL_LABEL) else {
+    let Some(window) = super::native_ui::surface_for(app, PANEL_LABEL) else {
         return false;
     };
     let Ok(cursor) = window.cursor_position() else {
@@ -456,10 +469,9 @@ fn tray_owns_focus(app: &tauri::AppHandle) -> bool {
         let root = GetAncestor(surface, GA_ROOT);
         // Match the actual native window, not its rectangle: an occluded strip
         // must not retain the panel when the user activates another application.
-        let over_floating = app
-            .get_webview_window(super::floating_monitor::LABEL)
-            .and_then(|window| window.hwnd().ok())
-            .is_some_and(|hwnd| root == hwnd.0.cast());
+        let over_floating = super::native_ui::surface_for(app, super::floating_monitor::LABEL)
+            .and_then(|surface| surface.hwnd())
+            .is_some_and(|hwnd| root == hwnd as _);
         if !over_entry
             && !super::taskbar_display::contains_point(app, cursor.x, cursor.y)
             && !over_floating
@@ -553,8 +565,8 @@ pub fn tray_pointer_left(app: &tauri::AppHandle) {
     {
         return;
     }
-    if let Some(window) = app.get_webview_window(PANEL_LABEL) {
-        if !window.is_focused().unwrap_or(false) {
+    if let Some(surface) = super::native_ui::surface_for(app, PANEL_LABEL) {
+        if !surface.is_focused() {
             hide(app);
         }
     }
@@ -567,24 +579,32 @@ pub fn hide(app: &tauri::AppHandle) {
         .panel_requested_at
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
-    if let Some(window) = app.get_webview_window(PANEL_LABEL) {
+    if let Some(surface) = super::native_ui::surface_for(app, PANEL_LABEL) {
         #[cfg(windows)]
         // This getter drains earlier queued show/focus requests before Hide.
-        let expects_blur = window.is_focused().unwrap_or(false);
+        // Only the WebView backend queues native blur events to account for.
+        let expects_blur = match &surface {
+            Surface::Webview(window) => window.is_focused().unwrap_or(false),
+            Surface::Native(_) => false,
+        };
         // Each focused native hide queues one blur, possibly after a newer open.
         #[cfg(windows)]
         if expects_blur {
             state.panel_hide_blurs.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(target_os = "macos")]
-        let result = {
-            let app = app.clone();
-            // with_webview can hold its dispatcher lock during a synchronous IPC
-            // callback; emitting visibility from there would reenter that lock.
-            window.run_on_main_thread(move || macos::hide(&app))
+        let result = match &surface {
+            Surface::Webview(window) => {
+                let app = app.clone();
+                // with_webview can hold its dispatcher lock during a synchronous IPC
+                // callback; emitting visibility from there would reenter that lock.
+                window.run_on_main_thread(move || macos::hide(&app))
+            }
+            #[cfg(windows)]
+            Surface::Native(_) => unreachable!("macOS has no native egui surface"),
         };
         #[cfg(not(target_os = "macos"))]
-        let result = window.hide();
+        let result = surface.hide();
         if let Err(error) = result {
             #[cfg(windows)]
             if expects_blur {
@@ -633,7 +653,7 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
-    let Some(window) = app.get_webview_window(PANEL_LABEL) else {
+    let Some(surface) = super::native_ui::surface_for(app, PANEL_LABEL) else {
         return Ok(());
     };
     let source = state
@@ -714,7 +734,9 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         let width = (WIDTH * scale).min(area.size.width as f64);
         let height = (HEIGHT * scale).min(area.size.height as f64);
         #[cfg(not(any(windows, target_os = "macos")))]
-        window.set_size(tauri::LogicalSize::new(width / scale, height / scale))?;
+        if let Surface::Webview(window) = &surface {
+            window.set_size(tauri::LogicalSize::new(width / scale, height / scale))?;
+        }
         let work = (
             area.position.x as f64,
             area.position.y as f64,
@@ -734,7 +756,7 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         #[cfg(not(windows))]
         let (x, y) = position(anchor, work, (width, height), 6.0 * scale);
         #[cfg(not(target_os = "macos"))]
-        window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))?;
+        surface.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))?;
         #[cfg(target_os = "macos")]
         {
             native_placement = Some(macos::Placement::from_physical(
@@ -748,8 +770,10 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         // conversion cannot clip the WebView after a scale/display change.
         #[cfg(windows)]
         {
-            super::windows_frame::refresh(&window)?;
-            window.set_size(tauri::PhysicalSize::new(
+            if let Some(hwnd) = surface.hwnd() {
+                super::windows_frame::refresh_handle(hwnd)?;
+            }
+            surface.set_size(tauri::PhysicalSize::new(
                 width.round() as u32,
                 height.round() as u32,
             ))?;
@@ -760,7 +784,7 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         );
     }
     #[cfg(not(target_os = "macos"))]
-    window.show()?;
+    surface.show_no_activate()?;
     #[cfg(not(target_os = "macos"))]
     let _ = app.emit_to(PANEL_LABEL, VISIBILITY_EVENT, true);
     #[cfg(target_os = "macos")]
@@ -772,7 +796,9 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         use gtk::prelude::GtkWindowExt;
 
         let app = app.clone();
-        let window = window.clone();
+        let Some(Surface::Webview(window)) = surface.clone() else {
+            return Ok(());
+        };
         // Tao queues GTK visibility changes and ignores focus while still hidden.
         // Run after those requests, restoring focusability before the first draw
         // of a prewarmed panel. A cancelled open must never reveal it again.
@@ -794,7 +820,7 @@ fn show_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         });
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    window.set_focus()?;
+    surface.set_focus()?;
     if let Some(started) = state
         .panel_requested_at
         .lock()

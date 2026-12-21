@@ -12,6 +12,7 @@ mod memory_automatic;
 pub mod memory_preferences;
 pub mod memory_release;
 pub mod memory_window;
+pub mod native_ui;
 pub mod network_traffic;
 pub mod panel;
 pub mod panel_page;

@@ -32,7 +32,7 @@ pub fn toggle_click_through(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 pub(super) fn apply_cursor_events(
-    window: &tauri::WebviewWindow,
+    window: &crate::resident::native_ui::Surface,
     applied: &AtomicBool,
     click_through: bool,
 ) -> tauri::Result<()> {
@@ -57,7 +57,7 @@ pub(super) fn apply_cursor_events(
 }
 
 pub fn anchor(app: &tauri::AppHandle) -> Option<(f64, f64)> {
-    let window = app.get_webview_window(LABEL)?;
+    let window = crate::resident::native_ui::surface_for(app, LABEL)?;
     let point = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
     Some((
@@ -72,7 +72,7 @@ pub fn panel_position(
     size: (f64, f64),
     gap: f64,
 ) -> Option<(f64, f64)> {
-    let window = app.get_webview_window(LABEL)?;
+    let window = crate::resident::native_ui::surface_for(app, LABEL)?;
     let origin = window.outer_position().ok()?;
     let bounds = window.outer_size().ok()?;
     Some(super::geometry::detail_position(

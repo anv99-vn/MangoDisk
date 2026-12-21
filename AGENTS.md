@@ -59,6 +59,8 @@ Do not create broad modules such as `common`, `misc`, `manager`, `optimization`,
 
 ## Required validation
 
+Do not run Cargo commands on the local machine. All Rust validation — formatting, clippy, `cargo check`, and tests — runs in the `Cross-platform Check` GitHub Action on pull requests and manual dispatch. Locally, run only the frontend checks (`pnpm check:frontend`); treat `pnpm check` and `cargo test` as CI entry points, not local commands.
+
 Run the smallest applicable checks during development and the complete checks before submitting a change or preparing a release:
 
 ```sh

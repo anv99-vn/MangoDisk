@@ -52,7 +52,7 @@ impl Placement {
     }
 }
 pub(super) fn apply(
-    window: &tauri::WebviewWindow,
+    window: &crate::resident::native_ui::Surface,
     snapshot: &Snapshot,
     placement: &Mutex<Placement>,
     widths: &[f64],
@@ -83,8 +83,8 @@ pub(super) fn apply(
             .columns
             .clone());
     }
-    let monitors = app.available_monitors()?;
-    let monitor = if moved.is_some() {
+    let monitors = window.monitors()?;
+    let monitor: Option<crate::resident::native_ui::MonitorInfo> = if moved.is_some() {
         window.current_monitor()?
     } else {
         None
@@ -92,21 +92,21 @@ pub(super) fn apply(
     .or_else(|| {
         monitors
             .iter()
-            .find(|m| m.name().is_some_and(|name| name == &bookmark.monitor))
+            .find(|m| !m.name.is_empty() && m.name == bookmark.monitor)
             .cloned()
     })
-    .or(app.primary_monitor()?);
+    .or(window.primary_monitor()?);
     let Some(monitor) = monitor else {
         return Err(std::io::Error::other("floating monitor work area unavailable").into());
     };
-    let work = monitor.work_area();
+    let (work_x, work_y, work_width, work_height) = monitor.work_area;
     let area = Area {
-        x: work.position.x,
-        y: work.position.y,
-        width: work.size.width,
-        height: work.size.height,
+        x: work_x,
+        y: work_y,
+        width: work_width,
+        height: work_height,
     };
-    let scale = monitor.scale_factor();
+    let scale = monitor.scale_factor;
     if area.width == 0 || area.height == 0 || !scale.is_finite() || scale <= 0.0 {
         return Err(std::io::Error::other("floating monitor work area or DPI invalid").into());
     }
@@ -149,15 +149,13 @@ pub(super) fn apply(
             // Move before sizing so a monitor transition cannot use the previous DPI.
             window.set_position(PhysicalPosition::new(point.0, point.1))?;
             #[cfg(windows)]
-            crate::resident::windows_frame::refresh(window)?;
+            if let Some(hwnd) = window.hwnd() {
+                crate::resident::windows_frame::refresh_handle(hwnd)?;
+            }
             window.set_size(PhysicalSize::new(size.0, size.1))?;
         }
-        let captured = bookmark.after_placement(
-            monitor.name().cloned().unwrap_or_default(),
-            area,
-            size,
-            moved.map(|_| point),
-        );
+        let captured =
+            bookmark.after_placement(monitor.name.clone(), area, size, moved.map(|_| point));
         {
             let mut position = placement.lock().unwrap_or_else(|e| e.into_inner());
             position.bookmark = captured.clone();
@@ -166,7 +164,7 @@ pub(super) fn apply(
             position.moved = None;
         }
         if captured != bookmark {
-            save_position(app, &captured);
+            save_position(&app, &captured);
         }
         let previous = previous_point.unwrap_or(point);
         let reason = if moved.is_some() {
